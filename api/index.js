@@ -8,7 +8,38 @@ const DOMAIN = process.env.DOMAIN || "example.com";
 const REMARKS = process.env.REMARKS || "vercel-ws";
 const WS_PATH = process.env.WS_PATH || "/";
 
+// proxyIP：CF 系站点在边缘平台上直连会回环失败，需要经第三方中转
+// 不配置时行为和原版一致（全部直连）
+const PROXY_IP = process.env.PROXY_IP || "";
+const PROXY_PORT = Number(process.env.PROXY_PORT || 443);
+
 const uuidBytes = Buffer.from(UUID.replace(/-/g, ""), "hex");
+
+// 这些域名直连必然连回自己，必须走 proxyIP
+const CF_DOMAINS = [
+  "cloudflare.com",
+  "cloudflareclient.com",
+  "workers.dev",
+  "pages.dev",
+  "chatgpt.com",
+  "openai.com",
+  "claude.ai",
+  "anthropic.com",
+  "discord.com",
+  "discord.gg",
+  "x.com",
+  "twitter.com",
+  "x.ai",
+  "grok.com",
+  "perplexity.ai",
+  "copilot.microsoft.com",
+];
+
+function needsProxy(host) {
+  if (!PROXY_IP) return false;
+  const h = String(host).toLowerCase();
+  return CF_DOMAINS.some((d) => h === d || h.endsWith("." + d));
+}
 
 /**
  * VLESS handshake parser
@@ -72,7 +103,8 @@ const server = createServer((req, res) => {
     const welcomeInfo = `
       <h3>Welcome</h3>
       <p>You can visit <span style="font-weight: bold">/your-uuid</span> to view your subscription information, enjoy it ~</p>
-      <h3>GitHub (Give it a &#11088; if you like it!)</h3>
+      <p>proxyIP: <span style="font-weight: bold">${PROXY_IP || "not configured"}</span></p>
+      <h3>GitHub</h3>
       <a href="https://github.com/vevc/verlay" target="_blank" style="color: blue">https://github.com/vevc/verlay</a>
     `;
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -109,15 +141,39 @@ wss.on("connection", (ws) => {
       ws.send(Buffer.from([version, 0]));
 
       const duplex = createWebSocketStream(ws);
-      const socket = net.connect({ host, port }, () => {
+
+      // CF 系站点走 proxyIP，其余直连
+      const viaProxy = needsProxy(host);
+      const targetHost = viaProxy ? PROXY_IP : host;
+      const targetPort = viaProxy ? PROXY_PORT : port;
+
+      const socket = net.connect({ host: targetHost, port: targetPort }, () => {
         socket.write(buffer.subarray(offset));
         duplex.pipe(socket).pipe(duplex);
       });
 
       duplex.on("error", () => {});
-      socket.on("error", () => {});
-      socket.on("close", () => ws.terminate());
-      duplex.on("close", () => socket.destroy());
+      socket.on("error", () => {
+        try {
+          ws.close();
+        } catch {
+          /* ignore */
+        }
+      });
+      socket.on("close", () => {
+        try {
+          ws.terminate();
+        } catch {
+          /* ignore */
+        }
+      });
+      duplex.on("close", () => {
+        try {
+          socket.destroy();
+        } catch {
+          /* ignore */
+        }
+      });
     } catch {
       ws.close();
     }
